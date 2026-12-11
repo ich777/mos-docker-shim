@@ -5,14 +5,29 @@
 # Lets containers on a macvlan/ipvlan LAN network reach the host, by creating
 # a shim interface on the host that sits on the same L2 segment.
 #
-# Two problems with the original implementation are fixed here:
+# Three problems with the original implementation are addressed here:
 #
 #  1. Interface detection. The interface was picked by looking up "eth0" in
 #     /boot/config/network.json and mapping bridged -> br0, otherwise eth0.
 #     Any install that puts the LAN address on a VLAN sub-interface (br0.100,
 #     bond0.10, ...) therefore got "Device br0 does not exist" and the plugin
-#     silently did nothing. Detect the real interface instead: the device that
-#     carries the default route, falling back to a bridge with a global IPv4.
+#     silently did nothing.
+#
+#     Detection now runs in three stages and never trusts a single source:
+#       a) the device of a default route, in metric order, accepted only if it
+#          is a real ethernet link (link/ether). This skips WireGuard,
+#          Tailscale, Netbird, tun/ppp and docker/veth devices, which report
+#          "link/none" or "link/ppp" and would otherwise win, because a VPN
+#          client frequently installs its own default route with a better
+#          metric than the LAN.
+#       b) /boot/config/network.json: the bridge or VLAN that owns the default
+#          gateway. This works before the interface exists, so a DHCP lease
+#          that has not arrived yet at boot no longer breaks the plugin.
+#       c) the legacy eth0 -> br0 rule, as a last resort only.
+#
+#     The default-route parser walks the fields looking for the "dev" keyword
+#     instead of using a fixed position, so "default via 1.2.3.4 dev br0",
+#     "default dev wg0 scope link" and any extra options all parse correctly.
 #
 #  2. Route scope. Adding <net>.0/25 and <net>.128/25 through the shim covers
 #     the whole LAN, including the default gateway and the DNS servers. As soon
@@ -21,47 +36,145 @@
 #     individual container addresses (/32) and pin the source address, so the
 #     rest of the LAN keeps using the normal path.
 #
-# Route maintenance is also needed because containers appear after mos_start
-# runs and their addresses change on restart, so the desired routes are
-# reconciled from a cron job instead of being written once.
+#  3. Reconciliation. Containers appear after mos_start runs, their addresses
+#     change on restart, and the shim itself may have to move when the chosen
+#     interface changes. Instead of writing routes once, a cron job re-runs
+#     shim_ensure() every minute: it re-detects the interface, drops shims that
+#     belong to an interface we no longer use, recreates a missing shim and
+#     reconciles the /32 routes. That is also what makes the late-DHCP and
+#     boot-order cases converge without blocking the boot.
 
-# --- interface detection -------------------------------------------------
-
-interface_name=$(ip -o route show default 2>/dev/null \
-  | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit }}')
-
-# The shim itself, docker's own bridges, veth pairs, tailscale and tunnels are
-# never the LAN interface even if they happen to hold a default route.
-case "$interface_name" in
-  shim-*|docker*|br-*|veth*|tailscale*|tun*|"") interface_name="" ;;
-esac
-
-if [ -z "$interface_name" ]; then
-  interface_name=$(ip -o -f inet addr show scope global 2>/dev/null \
-    | grep -v -E ' (shim-|docker|br-|tailscale|tun|veth|lo)' \
-    | awk '{print $2}' | grep -E '^(br|eth|bond)' | head -1)
-fi
-
-if [ -z "$interface_name" ]; then
-  # Legacy fallback for setups where eth0 is not bridged at all.
-  bridged=$(jq -r '.interfaces[] | select(.name == "eth0") | .type' /boot/config/network.json 2>/dev/null)
-  if [ "$bridged" == "bridged" ] ; then
-    interface_name="br0"
-  else
-    interface_name="eth0"
-  fi
-fi
-
-# Set shim name
-shim_name="shim-${interface_name}"
-
-# Get host IP
-host_ip=$(ip -o -f inet addr show "$interface_name" 2>/dev/null \
-  | awk '{print $4}' | cut -d/ -f1 | head -1)
+SHIM_NETWORK_JSON=/boot/config/network.json
 
 # Address that holds the container /32 routes in sync across container
 # restarts; /etc is repopulated every boot because mos_start runs again.
 SYNC_CRON=/etc/cron.d/docker-shim-sync
+
+# --- interface detection -------------------------------------------------
+
+# True for an interface we may put the shim on.
+#
+# Two independent guards, because a name pattern alone is not enough: a VPN
+# client can name its device anything (netbird uses wt0, proton uses
+# ipv6tun0, ...), and a user can rename a bridge to something that reads like
+# a tunnel. The link type is what actually distinguishes them:
+#   hardware / bridge / VLAN / bond -> link/ether
+#   wireguard, tailscale, tun, ppp, netbird -> link/none or link/ppp
+shim_is_lan_dev() {
+  case "$1" in
+    ''|lo|lo0) return 1 ;;
+    shim-*|docker*|br-*|veth*|virbr*|lxcbr*|cni*|flannel*|cali*|kube*|\
+    tailscale*|wg*|wt*|zt*|nebula*|nordlynx*|proton*|mycelium*|zerotier*|\
+    tun*|tap*|ppp*|ip6tnl*|sit*|gre*|erspan*|vxlan*|genev*|dummy*)
+      return 1 ;;
+  esac
+  [ -d "/sys/class/net/$1" ] || return 1
+  ip -o link show dev "$1" 2>/dev/null | grep -q 'link/ether'
+}
+
+# a) Default-route device. No positional awk: find the token after "dev".
+shim_iface_from_routes() {
+  local cand
+
+  for cand in $(ip -o -4 route show default 2>/dev/null \
+      | awk '{ for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); break } }'); do
+    if shim_is_lan_dev "$cand"; then
+      echo "$cand"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+# b) The interface that owns the default gateway according to the config. This
+#    is the only source that is already valid before the link is up.
+shim_iface_from_config() {
+  local json name
+
+  [ -r "$SHIM_NETWORK_JSON" ] || return 1
+  json=$(cat "$SHIM_NETWORK_JSON" 2>/dev/null) || return 1
+  [ -n "$json" ] || return 1
+
+  # b1) a bridge/bond with a configured gateway
+  name=$(printf '%s' "$json" | jq -r '
+    (.interfaces // [])[]
+    | select((.status // "enabled") == "enabled")
+    | select((.ipv4 // []) | any((.gateway // "") != ""))
+    | .name' 2>/dev/null | head -1)
+  [ -n "$name" ] && { echo "$name"; return 0; }
+
+  # b2) a VLAN sub-interface with a configured gateway
+  name=$(printf '%s' "$json" | jq -r '
+    (.interfaces // [])[]
+    | select((.status // "enabled") == "enabled")
+    | . as $iface
+    | (.vlans // [])[]
+    | select(((.ipv4 // []) | any((.gateway // "") != "")))
+    | "\($iface.name).\(.vlan_id)"' 2>/dev/null | head -1)
+  [ -n "$name" ] && { echo "$name"; return 0; }
+
+  # b3) DHCP without a lease yet: the config still names the intended device
+  name=$(printf '%s' "$json" | jq -r '
+    (.interfaces // [])[]
+    | select((.status // "enabled") == "enabled")
+    | select((.ipv4 // []) | any(.dhcp == true))
+    | .name' 2>/dev/null | head -1)
+  [ -n "$name" ] && { echo "$name"; return 0; }
+
+  # b4) a VLAN on DHCP
+  name=$(printf '%s' "$json" | jq -r '
+    (.interfaces // [])[]
+    | . as $iface
+    | (.vlans // [])[]
+    | select(((.ipv4 // []) | any(.dhcp == true)))
+    | "\($iface.name).\(.vlan_id)"' 2>/dev/null | head -1)
+  [ -n "$name" ] && { echo "$name"; return 0; }
+
+  return 1
+}
+
+# c) Legacy assumption, last resort only.
+shim_iface_legacy() {
+  local bridged
+
+  bridged=$(jq -r '.interfaces[] | select(.name == "eth0") | .type' "$SHIM_NETWORK_JSON" 2>/dev/null)
+  if [ "$bridged" = "bridged" ] ; then
+    echo "br0"
+  else
+    echo "eth0"
+  fi
+}
+
+# Set interface_name / shim_name / host_ip. Returns non-zero when nothing
+# usable is known yet (boot, or an address that has not been assigned).
+shim_detect_interface() {
+  interface_name=$(shim_iface_from_routes 2>/dev/null)
+  [ -n "$interface_name" ] || interface_name=$(shim_iface_from_config 2>/dev/null)
+  [ -n "$interface_name" ] || interface_name=$(shim_iface_legacy 2>/dev/null)
+
+  shim_name="shim-${interface_name}"
+  host_ip=$(ip -o -4 addr show "$interface_name" scope global 2>/dev/null \
+    | awk '{print $4}' | cut -d/ -f1 | head -1)
+
+  [ -n "$interface_name" ] && [ -n "$host_ip" ]
+}
+
+# Bounded wait, used after services are up (not during the early boot phase,
+# where blocking would only delay the boot for the same result).
+shim_wait_interface() {
+  local deadline
+  deadline=$(( $(date +%s) + ${1:-30} ))
+
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if shim_detect_interface && ip link show "$interface_name" >/dev/null 2>&1 ; then
+      return 0
+    fi
+    sleep 1
+  done
+
+  return 1
+}
 
 # --- desired routes ------------------------------------------------------
 
@@ -121,8 +234,9 @@ shim_install_cron() {
   # glob and cron lines are whitespace-delimited, so an unquoted $(ls ...) keeps
   # the rule readable and avoids escaping through the heredoc.
   cat > "$SYNC_CRON" <<EOF
-# Written by the MOS docker-shim plugin: keeps the container /32 routes in sync
-* * * * * root /bin/bash -c '. \$(ls -d /boot/optional/plugins/docker-shim/*/ 2>/dev/null | sort -V | tail -1)functions >/dev/null 2>&1; shim_sync_routes' >/dev/null 2>&1
+# Written by the MOS docker-shim plugin: keeps the shim and its container /32
+# routes in sync across boots, DHCP leases and container restarts.
+* * * * * root /bin/bash -c '. \$(ls -d /boot/optional/plugins/docker-shim/*/ 2>/dev/null | sort -V | tail -1)functions >/dev/null 2>&1; shim_ensure' >/dev/null 2>&1
 EOF
   chmod 644 "$SYNC_CRON"
   return 0
@@ -133,10 +247,20 @@ shim_remove_cron() {
   return 0
 }
 
+# --- lifecycle -----------------------------------------------------------
+
 # Docker shim function
 docker_shim() {
+  # Re-detect on every call: the interface, the address or the shim name may
+  # have changed since this file was sourced (DHCP, VLAN added at runtime).
+  shim_detect_interface
   if [ -z "$interface_name" ] || [ -z "$host_ip" ]; then
-    echo "docker-shim: no LAN interface with an IPv4 address found, skipping"
+    echo "docker-shim: no LAN interface with an IPv4 address found yet, skipping"
+    return 0
+  fi
+
+  if ! ip link show "$interface_name" >/dev/null 2>&1 ; then
+    echo "docker-shim: $interface_name does not exist yet, skipping"
     return 0
   fi
 
@@ -161,6 +285,28 @@ docker_shim() {
   shim_install_cron
 }
 
+# Idempotent convergence step, safe to run every minute from cron.
+shim_ensure() {
+  local stale
+
+  shim_detect_interface || return 0
+
+  # Drop shims that belong to an interface we no longer use, so a moved
+  # address does not leave a second shim polluting the routing table.
+  for stale in $(ls /sys/class/net 2>/dev/null | grep '^shim-' || true); do
+    [ "$stale" = "$shim_name" ] || ip link del "$stale" 2>/dev/null
+  done
+
+  if ! ip link show "$shim_name" >/dev/null 2>&1 ; then
+    docker_shim
+  else
+    shim_sync_routes
+    shim_install_cron
+  fi
+
+  return 0
+}
+
 # Remove Docker shim function
 remove_shim() {
   shim_remove_cron
@@ -180,13 +326,21 @@ install() {
 }
 
 mos_start() {
+  # Early boot: no blocking, the cron reconcile covers a slow DHCP lease.
   docker_shim
 }
 
 mos_start_after_services() {
+  # Services are up, so the link usually is too; a short wait removes the
+  # window where the first container starts before the shim exists.
+  shim_wait_interface 30
   docker_shim
 }
 
 uninstall() {
   remove_shim
 }
+
+# Populate interface_name / shim_name / host_ip for callers that source this
+# file directly (audit scripts, the cron command above).
+shim_detect_interface 2>/dev/null || true
