@@ -1,0 +1,7 @@
+{
+  "plugin_docker_shim": {
+    "title": "Docker Local Host Access",
+    "description": "Dieses Plugin erlaubt Containern in LAN-Netzwerken (br0/eth0, macvlan/ipvlan) den Host zu erreichen. Dazu wird eine Shim-Schnittstelle auf der LAN-Schnittstelle angelegt und ihr die Host-Adresse zugewiesen, es werden keine Host-Routen geändert.",
+    "hint": "Bei ipvlan funktioniert nur der Verkehr vom Container zum Host, die Gegenrichtung ist durch den ipvlan-Treiber begrenzt."
+  }
+}
