@@ -62,7 +62,7 @@ docker_shim() {
   local interface=$(lan_interface)
   local shim="shim-$interface"
   local host_cidr=$(ip -4 -br addr show scope global primary dev $interface 2>/dev/null | awk '{print $3; exit}')
-  local want_kind kind stale
+  local want_kind kind stale cidr
 
   if [ ! -e /sys/class/net/$interface ] || [ -z "$host_cidr" ] ; then
     echo "No LAN interface with an IPv4 address found"
@@ -110,6 +110,17 @@ docker_shim() {
     ip -4 addr flush dev $shim 2>/dev/null
     ip -6 addr flush dev $shim 2>/dev/null
     ip -4 addr add $host_cidr dev $shim metric 0 || return 1
+  fi
+
+  # Same for IPv6 on macvlan, metric 1 because 0 means the default 256 there
+  # Router advertisements stay on the LAN interface
+  local host_cidr6=$(ip -j -6 addr show dev $interface scope global -temporary 2>/dev/null | jq -r '.[].addr_info[]? | "\(.local)/\(.prefixlen)"')
+  if [ "$want_kind" = macvlan ] && [ -n "$host_cidr6" ] ; then
+    echo 0 > /proc/sys/net/ipv6/conf/$shim/accept_ra
+    echo 0 > /proc/sys/net/ipv6/conf/$shim/disable_ipv6
+    for cidr in $host_cidr6 ; do
+      ip -6 addr replace $cidr dev $shim nodad metric 1 || return 1
+    done
   fi
 
   echo "$shim is up on $interface with $host_cidr"
