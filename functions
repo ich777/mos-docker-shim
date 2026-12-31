@@ -31,7 +31,7 @@ lan_interface() {
   while true; do
     upper=""
     for path in /sys/class/net/$dev/upper_*; do
-      [ -e "$path" ] && upper=${path##*/upper_} && break
+      [ -e "$path" ] && [ "${path##*/upper_shim-}" = "$path" ] && upper=${path##*/upper_} && break
     done
     [ -z "$upper" ] && break
     dev=$upper
@@ -105,11 +105,25 @@ docker_shim() {
   # Containers answer on this interface, strict reverse path filtering would drop them
   [ -w /proc/sys/net/ipv4/conf/$shim/rp_filter ] && echo 2 > /proc/sys/net/ipv4/conf/$shim/rp_filter
 
-  # The host address has to be on a port of the container network, prefix like on the LAN interface
-  if [ "$(ip -4 -br addr show dev $shim 2>/dev/null | awk '{print $3; exit}')" != "$host_cidr" ] ; then
+  local shim_cidr=$host_cidr
+  if [ "$want_kind" = ipvlan ] ; then
+    shim_cidr=169.254.77.1/32
+    [ -w /proc/sys/net/ipv4/conf/$shim/arp_announce ] && echo 2 > /proc/sys/net/ipv4/conf/$shim/arp_announce
+  fi
+
+  if [ "$(ip -4 -br addr show dev $shim 2>/dev/null | awk '{print $3; exit}')" != "$shim_cidr" ] ; then
     ip -4 addr flush dev $shim 2>/dev/null
     ip -6 addr flush dev $shim 2>/dev/null
-    ip -4 addr add $host_cidr dev $shim metric 0 || return 1
+    ip -4 addr add $shim_cidr dev $shim noprefixroute || return 1
+  fi
+
+  local subnet=$(ip -4 route show dev $interface proto kernel scope link src ${host_cidr%/*} 2>/dev/null | awk '{print $1; exit}')
+  if [ -n "$subnet" ] && [ -z "$(ip -4 route show $subnet dev $shim 2>/dev/null)" ] ; then
+    ip -4 route prepend $subnet dev $shim scope link src ${host_cidr%/*} || return 1
+  fi
+
+  if [ "$(cat /proc/sys/net/ipv4/conf/$interface/rp_filter 2>/dev/null)" = 1 ] ; then
+    echo 2 > /proc/sys/net/ipv4/conf/$interface/rp_filter
   fi
 
   echo "$shim is up on $interface with $host_cidr"
